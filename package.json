@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vercel dev",
     "build": "echo 'No build step required'",
-    "start": "echo 'Static files served by Vercel'"
+    "start": "echo 'Static files served by Vercel'",
+    "venice:chat": "node --env-file=.env scripts/venice-chat.mjs"
   },
   "keywords": [
     "landing-page",
@@ -22,5 +23,8 @@
   },
   "engines": {
     "node": ">=18.x"
+  },
+  "dependencies": {
+    "openai": "^7.65.0"
   }
 }
