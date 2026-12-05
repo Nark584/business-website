@@ -144,15 +144,20 @@ def run_discovery_cycle(
         if not cand.domain:
             return False
         investigated += 1
-        draft = analyzer.analyze(
-            name=cand.name or cand.domain,
-            domain=cand.domain,
-            country=cand.country or "",
-            discovery_url=cand.url,
-        )
-        if cand.asn and not draft.asn:
-            draft.asn = cand.asn
-        _persist_draft(draft, session_factory=get_session)
+        try:
+            draft = analyzer.analyze(
+                name=cand.name or cand.domain,
+                domain=cand.domain,
+                country=cand.country or "",
+                discovery_url=cand.url,
+            )
+            if cand.asn and not draft.asn:
+                draft.asn = cand.asn
+            _persist_draft(draft, session_factory=get_session)
+        except Exception as exc:
+            # Um candidato ruim não derruba o lote: registra e segue.
+            logger.warning("falha ao investigar %s: %s", cand.domain, exc)
+            return False
         known_providers.append(draft_to_provider_stub(draft))
         if draft.domain:
             known_domains.add(draft.domain)

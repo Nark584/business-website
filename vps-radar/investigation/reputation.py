@@ -14,6 +14,7 @@ import ipaddress
 import logging
 from dataclasses import dataclass, field
 
+import dns.exception
 import dns.resolver
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ def check_ip_dnsbl(ip: str, dnsbls: tuple[str, ...] = DNSBLS) -> list[DNSBLResul
             results.append(DNSBLResult(ip=ip, dnsbl=dnsbl, listed=True, detail=detail))
         except dns.resolver.NXDOMAIN:
             results.append(DNSBLResult(ip=ip, dnsbl=dnsbl, listed=False))
-        except dns.resolver.DNSException as exc:
+        except dns.exception.DNSException as exc:
             results.append(DNSBLResult(ip=ip, dnsbl=dnsbl, listed=False, detail=f"erro: {exc}"))
     return results
 

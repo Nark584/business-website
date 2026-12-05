@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+import dns.exception
 import dns.resolver
 import httpx
 
@@ -128,7 +129,7 @@ def resolve_ips(domain: str) -> list[str]:
     try:
         answers = dns.resolver.resolve(domain, "A", lifetime=10)
         return [rdata.address for rdata in answers]
-    except (dns.resolver.DNSException, ValueError) as exc:
+    except (dns.exception.DNSException, ValueError) as exc:
         logger.warning("falha ao resolver %s: %s", domain, exc)
         return []
 
@@ -142,7 +143,7 @@ def asn_for_ip(ip: str) -> tuple[int | None, str | None]:
         record = str(answers[0]).strip('"')
         asn_text = record.split("|")[0].strip()
         return int(asn_text), None
-    except (dns.resolver.DNSException, ValueError) as exc:
+    except (dns.exception.DNSException, ValueError) as exc:
         logger.warning("falha ao consultar ASN de %s: %s", ip, exc)
         return None, None
 

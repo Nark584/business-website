@@ -12,6 +12,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+import dns.exception
 import dns.resolver
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,6 @@ def lookup_ptr(ip: str) -> str | None:
     try:
         answers = dns.resolver.resolve_address(ip)
         return str(answers[0]).rstrip(".")
-    except (dns.resolver.DNSException, ValueError) as exc:
+    except (dns.exception.DNSException, ValueError) as exc:
         logger.warning("falha ao consultar PTR de %s: %s", ip, exc)
         return None
