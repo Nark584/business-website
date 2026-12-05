@@ -486,6 +486,32 @@ def show_coverage() -> None:
           f"(× idiomas do país) + fóruns + domínios + sementes.")
 
 
+def sanitize_editorials() -> None:
+    """Marca registros editoriais existentes como ``status='editorial'``.
+
+    Aplica o mesmo critério de ``_looks_editorial`` (usado na descoberta para
+    descartar artigos/listas/diretórios antes da investigação) aos registros
+    já persistidos. Nada é apagado: fontes, pontuação e situação SMTP ficam
+    preservadas para auditoria; os filtros do dashboard e os relatórios
+    passam a excluí-los.
+    """
+    from database.database import get_session, init_db
+    from database.models import Provider
+
+    init_db()
+    marked = 0
+    with get_session() as session:
+        for provider in session.query(Provider).all():
+            if provider.status == "editorial":
+                continue
+            if _looks_editorial(provider.name or "", provider.domain or ""):
+                provider.status = "editorial"
+                marked += 1
+        session.commit()
+    logger.info("Saneamento editorial: %d registros marcados.", marked)
+    print(f"Saneamento concluído: {marked} registro(s) marcado(s) como 'editorial'.")
+
+
 def start_scheduler() -> None:
     """Agenda ciclos periódicos de descoberta com APScheduler."""
     settings = get_settings()
@@ -548,6 +574,10 @@ def main() -> None:
     )
 
     subparsers.add_parser("coverage", help="Relatório de cobertura de busca.")
+    subparsers.add_parser(
+        "sanitize-editorials",
+        help="Marca registros editoriais existentes como status='editorial'.",
+    )
     subparsers.add_parser("schedule", help="Agenda ciclos periódicos (APScheduler).")
 
     args = parser.parse_args()
@@ -562,6 +592,8 @@ def main() -> None:
         )
     elif args.command == "coverage":
         show_coverage()
+    elif args.command == "sanitize-editorials":
+        sanitize_editorials()
     elif args.command == "schedule":
         if not get_settings().scheduler_enabled:
             logger.warning("SCHEDULER_ENABLED=false no .env. Ative para usar o agendador.")

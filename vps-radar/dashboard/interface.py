@@ -36,6 +36,7 @@ def _load_countries() -> list[str]:
             session.execute(
                 select(Provider.country)
                 .where(Provider.country.is_not(None))
+                .where(Provider.status != "editorial")
                 .distinct()
                 .order_by(Provider.country.asc())
             )
@@ -46,10 +47,17 @@ def _load_countries() -> list[str]:
 
 
 def _query_providers(
-    country: str, smtp_status: str, confidence: str, min_score: int
+    country: str,
+    smtp_status: str,
+    confidence: str,
+    min_score: int,
+    include_editorials: bool = False,
 ) -> list[Provider]:
     statement = select(Provider).where(Provider.score >= min_score)
 
+    if not include_editorials:
+        # Registros saneados (artigos/listas/diretórios) ficam fora dos filtros.
+        statement = statement.where(Provider.status != "editorial")
     if country != "Todos":
         statement = statement.where(Provider.country == country)
     if smtp_status != "Todos":
@@ -65,7 +73,24 @@ def _query_providers(
 
 def _count_providers() -> int:
     with get_session() as session:
-        return int(session.execute(select(func.count()).select_from(Provider)).scalar_one())
+        return int(
+            session.execute(
+                select(func.count())
+                .select_from(Provider)
+                .where(Provider.status != "editorial")
+            ).scalar_one()
+        )
+
+
+def _count_editorials() -> int:
+    with get_session() as session:
+        return int(
+            session.execute(
+                select(func.count())
+                .select_from(Provider)
+                .where(Provider.status == "editorial")
+            ).scalar_one()
+        )
 
 
 def _load_provider_detail(provider_id: int) -> Provider | None:
@@ -280,13 +305,31 @@ def main() -> None:
             help="Exibe provedores com pontuação igual ou superior ao valor selecionado.",
         )
 
-    providers = _query_providers(selected_country, selected_smtp, selected_confidence, min_score)
+    show_editorials = st.checkbox(
+        "Mostrar registros editoriais saneados",
+        value=False,
+        help=(
+            "Inclui artigos, listas e diretórios identificados pelo saneamento "
+            "editorial (status='editorial'). Eles ficam fora dos filtros por padrão."
+        ),
+    )
+
+    providers = _query_providers(
+        selected_country, selected_smtp, selected_confidence, min_score,
+        include_editorials=show_editorials,
+    )
     total_registered = _count_providers()
+    editorials_marked = _count_editorials()
 
     metric_col1, metric_col2, metric_col3 = st.columns(3)
     metric_col1.metric("Provedores cadastrados", total_registered)
     metric_col2.metric("Resultados com os filtros", len(providers))
     metric_col3.metric("Pontuação mínima", f"{min_score}/100")
+    if editorials_marked:
+        st.caption(
+            f"{editorials_marked} registro(s) editorial(is) saneado(s) ficam fora "
+            "destas contagens; marque a opção acima para auditá-los."
+        )
 
     st.divider()
     st.subheader("Resultados")
