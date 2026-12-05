@@ -1,0 +1,76 @@
+"""Descoberta em diretórios pouco explorados e comunidades/fóruns regionais.
+
+Os diretórios são usados como SEMENTES, não como resultado final: cada nome
+encontrado passa pela investigação e deduplicação antes de entrar na base.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+from discovery.search_engine import SearchEngine, SearchResult
+
+logger = logging.getLogger(__name__)
+
+# Diretórios-semente da especificação (estratégia B).
+SEED_DIRECTORIES: dict[str, str] = {
+    "Oh My VPS": "https://ohmyvps.com/",
+    "LowEndTalk — Provider Directory": "https://lowendtalk.com/categories/providers",
+    "PeeringDB": "https://www.peeringdb.com/",
+}
+
+# Fóruns/comunidades regionais (estratégia D). A lista é deliberadamente
+# enxuta e amplável: novos fóruns regionais entram aqui ou via consultas
+# ``site:`` adicionadas em FORUM_QUERY_TEMPLATES.
+REGIONAL_FORUMS: dict[str, list[str]] = {
+    "internacional": [
+        "lowendtalk.com",
+        "lowendbox.com",
+        "webhostingtalk.com",
+        "reddit.com/r/VPS",
+    ],
+    "Brasil": ["under-linux.org", "reddit.com/r/sysadminbr"],
+    "Alemanha": ["administrator.de"],
+    "França": ["forum.hardware.fr", "journalduhacker.net"],
+    "Polônia": ["forum.webhosting.pl"],
+}
+
+# Modelos de consulta restrita a um fórum (site:), em idioma neutro.
+FORUM_QUERY_TEMPLATES: list[str] = [
+    "site:{forum} VPS provider {country}",
+    "site:{forum} VPS mail server port 25",
+    "site:{forum} reverse DNS VPS",
+]
+
+
+@dataclass
+class ForumSearch:
+    """Busca menções a provedores em fóruns e diretórios-semente."""
+
+    engine: SearchEngine
+    extra_forums: dict[str, list[str]] = field(default_factory=dict)
+
+    def forums_for_country(self, country: str) -> list[str]:
+        forums = list(REGIONAL_FORUMS.get("internacional", []))
+        forums.extend(REGIONAL_FORUMS.get(country, []))
+        forums.extend(self.extra_forums.get(country, []))
+        return forums
+
+    def search_country(self, country: str, max_per_query: int | None = None) -> list[SearchResult]:
+        seen: set[str] = set()
+        results: list[SearchResult] = []
+        for forum in self.forums_for_country(country):
+            for template in FORUM_QUERY_TEMPLATES:
+                query = template.format(forum=forum, country=country)
+                for result in self.engine.search_all(query, max_per_query):
+                    key = result.url.strip().lower()
+                    if key and key not in seen:
+                        seen.add(key)
+                        results.append(result)
+        logger.info("[fóruns/%s] %d resultados únicos.", country, len(results))
+        return results
+
+    def seed_directory_urls(self) -> list[str]:
+        """URLs semente para coleta direta (estrategia B)."""
+        return list(SEED_DIRECTORIES.values())
