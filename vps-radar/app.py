@@ -117,12 +117,20 @@ def run_discovery_cycle(
     logger.info("FASE 3/4: investigando candidatos (teto de %d)…", max_investigations)
     seen_domains: set[str] = set()
     investigated = new_providers = duplicates = 0
-    asn_queue: list[SeedCandidate] = []
+    investigated_phase4 = 0
+    asn_queue: list[tuple[int, str]] = []
 
-    def process_candidate(cand: SeedCandidate) -> bool:
-        """Investiga e persiste um candidato; True se era provedor novo."""
-        nonlocal investigated, new_providers, duplicates
-        if investigated >= max_investigations:
+    def process_candidate(cand: SeedCandidate, phase4: bool = False) -> bool:
+        """Investiga e persiste um candidato; True se era provedor novo.
+
+        A fase 4 (expansão ASN) tem teto próprio (``max_asn_expansions``),
+        independente do teto global da fase 3.
+        """
+        nonlocal investigated, new_providers, duplicates, investigated_phase4
+        if phase4:
+            if investigated_phase4 >= max_asn_expansions:
+                return False
+        elif investigated >= max_investigations:
             return False
         domain_key = (cand.domain or "").lower()
         if domain_key and (domain_key in seen_domains or domain_key in known_domains):
@@ -143,7 +151,10 @@ def run_discovery_cycle(
             return False
         if not cand.domain:
             return False
-        investigated += 1
+        if phase4:
+            investigated_phase4 += 1
+        else:
+            investigated += 1
         try:
             draft = analyzer.analyze(
                 name=cand.name or cand.domain,
@@ -163,7 +174,7 @@ def run_discovery_cycle(
             known_domains.add(draft.domain)
         new_providers += 1
         if draft.asn:
-            asn_queue.append(cand)
+            asn_queue.append((draft.asn, cand.country or ""))
         logger.info(
             "PROGRESSO: %d investigados | %d novos | %d duplicados | último: %s",
             investigated, new_providers, duplicates, cand.domain,
@@ -174,27 +185,45 @@ def run_discovery_cycle(
         process_candidate(cand)
 
     # --- Fase 4: expansão por ASN/infraestrutura ------------------------------
+    # Considera os ASNs novos deste ciclo E o backlog do banco (provedores
+    # com ASN cuja vizinhança ainda não foi expandida em rodadas anteriores).
     logger.info("FASE 4/4: expansão por ASN (teto de %d)…", max_asn_expansions)
-    from database.coverage import record_search
+    from database.coverage import record_search, was_executed
+
+    asn_targets: list[tuple[int, str]] = []  # (asn, país)
+    seen_asns: set[int] = set()
+    for new_asn, new_country in asn_queue:
+        if new_asn and new_asn not in seen_asns:
+            seen_asns.add(new_asn)
+            asn_targets.append((new_asn, new_country))
+    with get_session() as session:
+        from sqlalchemy import select as sa_select
+
+        for db_asn, db_country in session.execute(
+            sa_select(Provider.asn, Provider.country).where(Provider.asn.is_not(None))
+        ).all():
+            if db_asn and db_asn not in seen_asns:
+                seen_asns.add(db_asn)
+                asn_targets.append((db_asn, db_country or ""))
 
     expansions = 0
-    for cand in asn_queue:
-        if expansions >= max_asn_expansions or investigated >= max_investigations:
+    for asn, asn_country in asn_targets:
+        if expansions >= max_asn_expansions:
             break
-        asn = cand.asn
-        if not asn:
+        neighbours_query = f"asn-neighbours AS{asn}"
+        if was_executed(neighbours_query, None, "ripestat_api", "asn_expansion"):
             continue
         try:
             neighbours = ripestat.asn_neighbours(asn)[:3]
             record_search(
-                query=f"asn-neighbours AS{asn}", engine="ripestat_api",
-                source_kind="asn_expansion", country=cand.country,
+                query=neighbours_query, engine="ripestat_api",
+                source_kind="asn_expansion", country=asn_country or None,
                 results_count=len(neighbours), status="ok",
             )
         except Exception as exc:  # falha de API não derruba o ciclo
             record_search(
-                query=f"asn-neighbours AS{asn}", engine="ripestat_api",
-                source_kind="asn_expansion", country=cand.country,
+                query=neighbours_query, engine="ripestat_api",
+                source_kind="asn_expansion", country=asn_country or None,
                 status="error", detail=str(exc),
             )
             continue
@@ -207,26 +236,30 @@ def run_discovery_cycle(
                 continue
             if not holder:
                 continue
-            found, _ = engine.search_detailed(f"AS{neighbour_asn} {holder} VPS hosting")
-            record_search(
-                query=f"AS{neighbour_asn} {holder} VPS hosting",
-                engine="asn_expansion", source_kind="asn_expansion",
-                country=cand.country, results_count=len(found), status="ok",
-            )
+            found, statuses = engine.search_detailed(f"AS{neighbour_asn} {holder} VPS hosting")
+            for eng_name, (cnt, st, det) in statuses.items():
+                record_search(
+                    query=f"AS{neighbour_asn} {holder} VPS hosting",
+                    engine=eng_name, source_kind="asn_expansion",
+                    country=asn_country or None, results_count=cnt,
+                    status=st, detail=det,
+                )
             for result in found[:2]:
                 domain = extract_domain(result.url)
                 if domain:
                     process_candidate(
                         SeedCandidate(
                             name=holder, domain=domain, url=result.url,
-                            source=f"asn_expansion/AS{asn}", country=cand.country,
+                            source=f"asn_expansion/AS{asn}", country=asn_country,
                             asn=neighbour_asn,
-                        )
+                        ),
+                        phase4=True,
                     )
 
     logger.info(
-        "Ciclo concluído: %d investigados, %d novos, %d duplicados, %d expansões ASN.",
-        investigated, new_providers, duplicates, expansions,
+        "Ciclo concluído: %d investigados (+%d via expansão), %d novos, "
+        "%d duplicados, %d ASNs expandidos.",
+        investigated, investigated_phase4, new_providers, duplicates, expansions,
     )
 
 
