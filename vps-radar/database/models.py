@@ -182,6 +182,37 @@ class Source(Base):
     provider: Mapped[Provider] = relationship(back_populates="sources")
 
 
+class SearchCoverage(Base):
+    """Rastreamento de cobertura de busca.
+
+    Cada linha registra uma consulta executada (buscador, fórum, domínio,
+    diretório-semente ou expansão por ASN): o que foi pesquisado, para qual
+    país/idioma, em qual fonte, quando e com qual resultado. As próximas
+    rodadas consultam esta tabela para pular o já pesquisado e orientar o
+    que falta varrer.
+    """
+
+    __tablename__ = "search_coverage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    query: Mapped[str] = mapped_column(String(500), nullable=False, index=True)
+    country: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    language: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    engine: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    source_kind: Mapped[str] = mapped_column(
+        String(20), nullable=False, index=True
+    )  # search / forum / domain / seed / asn_expansion
+    target_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    results_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="ok", index=True
+    )  # ok / no_results / rate_limited / error
+    detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    executed_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, nullable=False, index=True
+    )
+
+
 class ScoreBreakdown(Base):
     """Decomposição da pontuação 0–100 por critério da especificação."""
 

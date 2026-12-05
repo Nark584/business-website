@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from config import Settings, get_settings
+from database.coverage import record_search, was_executed
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -74,9 +75,29 @@ class DomainDiscovery:
         """Busca páginas cujos domínios contêm os termos de infraestrutura."""
         seen: set[str] = set()
         results: list[SearchResult] = []
+        all_engines = self.engine.provider_names
         for keyword in DOMAIN_KEYWORDS:
             query = f"{keyword} VPS hosting {country}"
-            for result in self.engine.search_all(query, max_per_query):
+            pending = [
+                name
+                for name in all_engines
+                if not was_executed(query, country, name, "domain")
+            ]
+            if not pending:
+                continue
+            found, statuses = self.engine.search_detailed(query, max_per_query, only=pending)
+            for engine_name, (count, status, detail) in statuses.items():
+                record_search(
+                    query=query,
+                    country=country,
+                    language=None,
+                    engine=engine_name,
+                    source_kind="domain",
+                    results_count=count,
+                    status=status,
+                    detail=detail,
+                )
+            for result in found:
                 domain = extract_domain(result.url)
                 if not domain or not keyword_in_domain(domain):
                     continue

@@ -2,6 +2,9 @@
 
 Os diretórios são usados como SEMENTES, não como resultado final: cada nome
 encontrado passa pela investigação e deduplicação antes de entrar na base.
+
+Consultas executadas são registradas no rastreamento de cobertura
+(``database.coverage``, source_kind ``forum``).
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from database.coverage import record_search, was_executed
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -21,8 +25,7 @@ SEED_DIRECTORIES: dict[str, str] = {
 }
 
 # Fóruns/comunidades regionais (estratégia D). A lista é deliberadamente
-# enxuta e amplável: novos fóruns regionais entram aqui ou via consultas
-# ``site:`` adicionadas em FORUM_QUERY_TEMPLATES.
+# enxuta e amplável: novos fóruns regionais entram aqui.
 REGIONAL_FORUMS: dict[str, list[str]] = {
     "internacional": [
         "lowendtalk.com",
@@ -60,10 +63,31 @@ class ForumSearch:
     def search_country(self, country: str, max_per_query: int | None = None) -> list[SearchResult]:
         seen: set[str] = set()
         results: list[SearchResult] = []
+        all_engines = self.engine.provider_names
         for forum in self.forums_for_country(country):
             for template in FORUM_QUERY_TEMPLATES:
                 query = template.format(forum=forum, country=country)
-                for result in self.engine.search_all(query, max_per_query):
+                pending = [
+                    name
+                    for name in all_engines
+                    if not was_executed(query, country, name, "forum")
+                ]
+                if not pending:
+                    continue
+                found, statuses = self.engine.search_detailed(query, max_per_query, only=pending)
+                for engine_name, (count, status, detail) in statuses.items():
+                    record_search(
+                        query=query,
+                        country=country,
+                        language=None,
+                        engine=engine_name,
+                        source_kind="forum",
+                        target_url=forum,
+                        results_count=count,
+                        status=status,
+                        detail=detail,
+                    )
+                for result in found:
                     key = result.url.strip().lower()
                     if key and key not in seen:
                         seen.add(key)

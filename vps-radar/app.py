@@ -3,6 +3,7 @@
 Uso:
     python app.py dashboard        Sobe o painel Streamlit.
     python app.py discover --once  Roda UM ciclo de descoberta.
+    python app.py coverage         Relatório de cobertura de busca.
     python app.py schedule         Agenda ciclos periódicos (APScheduler).
 
 GUARDRAILS (resumo; detalhes no README):
@@ -33,19 +34,32 @@ logging.basicConfig(
 logger = logging.getLogger("vps-radar")
 
 
-def run_discovery_cycle() -> None:
-    """Um ciclo completo: descoberta → deduplicação → investigação → pontuação.
+def run_discovery_cycle(
+    countries: list[str] | None = None,
+    max_investigations: int = 80,
+    max_asn_expansions: int = 30,
+) -> None:
+    """Um ciclo completo de descoberta, com persistência incremental.
 
-    Em modo simulado (ENABLE_LIVE_DISCOVERY=false), os módulos de coleta não
-    fazem requisições de rede e o ciclo apenas registra que nada foi buscado.
+    Fases:
+    1. Sementes: Oh My VPS, LowEndTalk, PeeringDB por país (redes com site).
+    2. Buscas por país: queries traduzidas + fóruns + descoberta por domínios
+       (cada consulta registrada na cobertura; já cobertas são puladas).
+    3. Deduplicação e investigação de cada candidato novo (persiste um a um).
+    4. Expansão por ASN/infraestrutura (RIPEstat) dos provedores novos.
+
+    Em modo simulado (ENABLE_LIVE_DISCOVERY=false), nenhuma requisição de
+    rede é feita.
     """
     from database.database import get_session, init_db
     from database.models import Provider
-    from discovery.country_search import CountrySearch
+    from discovery.country_search import COUNTRY_ISO, CountrySearch, REGION_LANGUAGES
     from discovery.domain_discovery import DomainDiscovery, extract_domain
     from discovery.forum_search import ForumSearch
+    from discovery.seed_directories import SeedCandidate, SeedCollector
     from discovery.search_engine import SearchEngine
     from intelligence.duplicate_detector import check_duplicate
+    from investigation.network_analyzer import RIPEstatClient
     from investigation.provider_analyzer import ProviderAnalyzer
 
     settings = get_settings()
@@ -58,50 +72,160 @@ def run_discovery_cycle() -> None:
         )
         return
 
+    target_countries = countries or list(REGION_LANGUAGES)
     engine = SearchEngine.from_settings(settings)
     country_search = CountrySearch(engine)
     forum_search = ForumSearch(engine)
     domain_discovery = DomainDiscovery(engine, settings)
+    seed_collector = SeedCollector(settings)
     analyzer = ProviderAnalyzer(settings)
+    ripestat = RIPEstatClient(settings)
 
     with get_session() as session:
         known_providers = list(session.query(Provider).all())
+    known_domains = {p.domain for p in known_providers if p.domain}
 
-    for country, results in country_search.search_target_countries(
-        settings.target_countries or None
-    ).items():
+    # --- Fase 1: sementes ---------------------------------------------------
+    logger.info("FASE 1/4: coletando diretórios-semente…")
+    iso_map = {c: COUNTRY_ISO[c] for c in target_countries if c in COUNTRY_ISO}
+    candidates: list[SeedCandidate] = seed_collector.collect_all(iso_map)
+    logger.info("FASE 1 concluída: %d candidatos de sementes.", len(candidates))
+
+    # --- Fase 2: buscas por país/idioma + fóruns + domínios ------------------
+    logger.info("FASE 2/4: buscas por país (%d países)…", len(target_countries))
+    for country in target_countries:
+        results = country_search.search_country(country)
         results.extend(forum_search.search_country(country))
         results.extend(domain_discovery.search_domain_candidates(country))
-        logger.info("[%s] %d candidatos brutos.", country, len(results))
-
         for result in results:
             domain = extract_domain(result.url)
-            if not domain:
-                continue
-            verdict = check_duplicate(
-                name=result.title or domain,
-                domain=domain,
-                asn=None,
-                country=country,
-                existing=known_providers,
+            candidates.append(
+                SeedCandidate(
+                    name=(result.title or domain or "")[:200],
+                    domain=domain,
+                    url=result.url,
+                    source=result.engine or "busca",
+                    country=country,
+                )
             )
-            if verdict.is_duplicate:
-                logger.info("duplicata ignorada: %s (%s)", domain, verdict.reason)
-                continue
+        logger.info(
+            "FASE 2 [%s]: %d resultados; fila total: %d candidatos.",
+            country, len(results), len(candidates),
+        )
 
-            draft = analyzer.analyze(
-                name=result.title or domain,
-                domain=domain,
-                country=country,
-                discovery_url=result.url,
+    # --- Fase 3: deduplicação + investigação incremental ---------------------
+    logger.info("FASE 3/4: investigando candidatos (teto de %d)…", max_investigations)
+    seen_domains: set[str] = set()
+    investigated = new_providers = duplicates = 0
+    asn_queue: list[SeedCandidate] = []
+
+    def process_candidate(cand: SeedCandidate) -> bool:
+        """Investiga e persiste um candidato; True se era provedor novo."""
+        nonlocal investigated, new_providers, duplicates
+        if investigated >= max_investigations:
+            return False
+        domain_key = (cand.domain or "").lower()
+        if domain_key and (domain_key in seen_domains or domain_key in known_domains):
+            duplicates += 1
+            return False
+        if domain_key:
+            seen_domains.add(domain_key)
+        verdict = check_duplicate(
+            name=cand.name or cand.domain,
+            domain=cand.domain,
+            asn=cand.asn,
+            country=cand.country or "",
+            existing=known_providers,
+        )
+        if verdict.is_duplicate:
+            duplicates += 1
+            logger.info("duplicata: %s (%s)", cand.domain or cand.name, verdict.reason)
+            return False
+        if not cand.domain:
+            return False
+        investigated += 1
+        draft = analyzer.analyze(
+            name=cand.name or cand.domain,
+            domain=cand.domain,
+            country=cand.country or "",
+            discovery_url=cand.url,
+        )
+        if cand.asn and not draft.asn:
+            draft.asn = cand.asn
+        _persist_draft(draft, session_factory=get_session)
+        known_providers.append(draft_to_provider_stub(draft))
+        if draft.domain:
+            known_domains.add(draft.domain)
+        new_providers += 1
+        if draft.asn:
+            asn_queue.append(cand)
+        logger.info(
+            "PROGRESSO: %d investigados | %d novos | %d duplicados | último: %s",
+            investigated, new_providers, duplicates, cand.domain,
+        )
+        return True
+
+    for cand in candidates:
+        process_candidate(cand)
+
+    # --- Fase 4: expansão por ASN/infraestrutura ------------------------------
+    logger.info("FASE 4/4: expansão por ASN (teto de %d)…", max_asn_expansions)
+    from database.coverage import record_search
+
+    expansions = 0
+    for cand in asn_queue:
+        if expansions >= max_asn_expansions or investigated >= max_investigations:
+            break
+        asn = cand.asn
+        if not asn:
+            continue
+        try:
+            neighbours = ripestat.asn_neighbours(asn)[:3]
+            record_search(
+                query=f"asn-neighbours AS{asn}", engine="ripestat_api",
+                source_kind="asn_expansion", country=cand.country,
+                results_count=len(neighbours), status="ok",
             )
-            _persist_draft(draft, session_factory=get_session)
-            known_providers.append(draft_to_provider_stub(draft))
+        except Exception as exc:  # falha de API não derruba o ciclo
+            record_search(
+                query=f"asn-neighbours AS{asn}", engine="ripestat_api",
+                source_kind="asn_expansion", country=cand.country,
+                status="error", detail=str(exc),
+            )
+            continue
+        expansions += 1
+        for neighbour_asn in neighbours:
+            try:
+                overview = ripestat.as_overview(neighbour_asn)
+                holder = (overview.get("holder") or "")[:200]
+            except Exception:
+                continue
+            if not holder:
+                continue
+            found, _ = engine.search_detailed(f"AS{neighbour_asn} {holder} VPS hosting")
+            record_search(
+                query=f"AS{neighbour_asn} {holder} VPS hosting",
+                engine="asn_expansion", source_kind="asn_expansion",
+                country=cand.country, results_count=len(found), status="ok",
+            )
+            for result in found[:2]:
+                domain = extract_domain(result.url)
+                if domain:
+                    process_candidate(
+                        SeedCandidate(
+                            name=holder, domain=domain, url=result.url,
+                            source=f"asn_expansion/AS{asn}", country=cand.country,
+                            asn=neighbour_asn,
+                        )
+                    )
 
-    logger.info("Ciclo de descoberta concluído.")
+    logger.info(
+        "Ciclo concluído: %d investigados, %d novos, %d duplicados, %d expansões ASN.",
+        investigated, new_providers, duplicates, expansions,
+    )
 
 
-def draft_to_provider_stub(draft) -> Provider:
+def draft_to_provider_stub(draft):
     """Representação mínima do draft para deduplicação dentro do ciclo."""
     from database.models import Provider
 
@@ -213,6 +337,52 @@ def _persist_draft(draft, session_factory) -> None:
         logger.info("persistido: %s (%s pontos)", provider.name, provider.score)
 
 
+def show_coverage() -> None:
+    """Relatório de cobertura: o que já foi varrido versus o mapa total."""
+    from database.coverage import country_coverage, coverage_summary
+    from database.database import init_db
+    from discovery.country_search import BASE_QUERIES, REGION_LANGUAGES, queries_with_languages
+
+    init_db()
+    summary = coverage_summary()
+    expected = {
+        country: [q for q, _ in queries_with_languages(country)]
+        for country in REGION_LANGUAGES
+    }
+    rows = country_coverage(expected)
+
+    print("=" * 72)
+    print("COBERTURA DE BUSCA — VPS Radar Global")
+    print("=" * 72)
+    print(f"Execuções registradas: {summary['total']}")
+    if summary["by_status"]:
+        print("Por status: " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_status"].items())))
+    if summary["by_kind"]:
+        print("Por fonte:  " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_kind"].items())))
+    if summary["rate_limited_by_engine"]:
+        print("Rate limit: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(summary["rate_limited_by_engine"].items())
+        ))
+    print("-" * 72)
+    print(f"{'País':<20} {'Cobertas':>8} {'Previstas':>9} {'Pendentes':>9} {'%':>5}")
+    print("-" * 72)
+    total_done = total_expected = 0
+    for row in rows:
+        total_done += row["done"]
+        total_expected += row["expected"]
+        print(
+            f"{row['country']:<20} {row['done']:>8} {row['expected']:>9} "
+            f"{row['pending']:>9} {row['pct']:>4}%"
+        )
+    print("-" * 72)
+    pct = round(100 * total_done / total_expected) if total_expected else 100
+    print(f"{'TOTAL':<20} {total_done:>8} {total_expected:>9} "
+          f"{total_expected - total_done:>9} {pct:>4}%")
+    print("=" * 72)
+    print(f"Mapa total: {len(REGION_LANGUAGES)} países × {len(BASE_QUERIES)} consultas base "
+          f"(× idiomas do país) + fóruns + domínios + sementes.")
+
+
 def start_scheduler() -> None:
     """Agenda ciclos periódicos de descoberta com APScheduler."""
     settings = get_settings()
@@ -259,11 +429,22 @@ def main() -> None:
 
     discover_parser = subparsers.add_parser("discover", help="Ciclos de descoberta.")
     discover_parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Roda um único ciclo e sai (padrão).",
+        "--once", action="store_true", help="Roda um único ciclo e sai (padrão)."
+    )
+    discover_parser.add_argument(
+        "--countries", nargs="+", default=None,
+        help="Países-alvo (padrão: todos do mapa). Ex.: --countries Polônia Romênia",
+    )
+    discover_parser.add_argument(
+        "--max-investigations", type=int, default=80,
+        help="Teto de investigações de candidatos no ciclo (padrão: 80).",
+    )
+    discover_parser.add_argument(
+        "--max-asn-expansions", type=int, default=30,
+        help="Teto de expansões por ASN no ciclo (padrão: 30).",
     )
 
+    subparsers.add_parser("coverage", help="Relatório de cobertura de busca.")
     subparsers.add_parser("schedule", help="Agenda ciclos periódicos (APScheduler).")
 
     args = parser.parse_args()
@@ -271,12 +452,16 @@ def main() -> None:
     if args.command == "dashboard":
         start_dashboard()
     elif args.command == "discover":
-        run_discovery_cycle()
+        run_discovery_cycle(
+            countries=args.countries,
+            max_investigations=args.max_investigations,
+            max_asn_expansions=args.max_asn_expansions,
+        )
+    elif args.command == "coverage":
+        show_coverage()
     elif args.command == "schedule":
         if not get_settings().scheduler_enabled:
-            logger.warning(
-                "SCHEDULER_ENABLED=false no .env. Ative para usar o agendador."
-            )
+            logger.warning("SCHEDULER_ENABLED=false no .env. Ative para usar o agendador.")
             sys.exit(2)
         start_scheduler()
     else:

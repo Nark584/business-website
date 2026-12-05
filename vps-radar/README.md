@@ -135,12 +135,30 @@ O painel abre em `http://localhost:8501` com:
 
 ```bash
 python app.py discover --once
+# opções: --countries Polônia Romênia --max-investigations 80 --max-asn-expansions 30
 ```
 
-Fluxo do ciclo: descoberta (buscadores por país/idioma + fóruns + domínios) →
-deduplicação (domínio, ASN, nomes) → investigação (páginas públicas, política
-SMTP, rDNS, rede via RIPEstat/PeeringDB/RDAP) → pontuação objetiva 0–100 →
-persistência com fontes.
+Fluxo do ciclo: sementes (Oh My VPS, LowEndTalk, PeeringDB por país) →
+buscas por país/idioma + fóruns + domínios → deduplicação (domínio, ASN,
+nomes) → investigação (páginas públicas, política SMTP, rDNS, rede via
+RIPEstat/PeeringDB/RDAP) → pontuação objetiva 0–100 → persistência com
+fontes, e expansão por ASN das empresas novas.
+
+### Cobertura de busca
+
+Cada consulta executada (buscador, fórum, domínio, semente, expansão ASN) é
+registrada na tabela `search_coverage` com país, idioma, fonte, data e
+status (`ok`, `no_results`, `rate_limited`, `error`). As rodadas seguintes
+**pulam o que já foi coberto** e retentam automaticamente o que sofreu rate
+limit ou erro. Para ver o que já foi varrido versus o mapa total:
+
+```bash
+python app.py coverage
+```
+
+Rate limits são tratados com backoff exponencial; se um buscador bloquear,
+o bloqueio é registrado e o ciclo segue para as demais fontes (PeeringDB,
+RIPEstat, RDAP e diretórios não dependem de buscador).
 
 > Com `ENABLE_LIVE_DISCOVERY=false` (padrão), o ciclo roda em modo simulado e
 > não toca na internet. Ative conscientemente, revise `TARGET_COUNTRIES` e os

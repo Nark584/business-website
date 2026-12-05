@@ -3,6 +3,10 @@
 Muitos provedores regionais não têm divulgação internacional; por isso as
 consultas base são traduzidas/adaptadas para o idioma de cada país antes de
 serem enviadas ao ``SearchEngine``.
+
+Cada consulta executada é registrada no rastreamento de cobertura
+(``database.coverage``): rodadas seguintes pulam o que já foi pesquisado com
+sucesso e retentam o que sofreu rate limit ou erro.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from database.coverage import record_search, was_executed
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -44,6 +49,18 @@ REGION_LANGUAGES: dict[str, list[str]] = {
     "China": ["zh", "en"],
     "Singapura": ["en", "zh"],
     "Índia": ["en"],
+}
+
+# Códigos ISO 3166-1 alfa-2 dos países do mapa (PeeringDB, RDAP, relatórios).
+COUNTRY_ISO: dict[str, str] = {
+    "Romênia": "RO", "Polônia": "PL", "Bulgária": "BG",
+    "República Tcheca": "CZ", "Eslováquia": "SK",
+    "Alemanha": "DE", "Áustria": "AT", "França": "FR", "Bélgica": "BE",
+    "Espanha": "ES", "Portugal": "PT", "Holanda": "NL",
+    "Finlândia": "FI", "Suécia": "SE",
+    "Brasil": "BR", "Argentina": "AR", "Chile": "CL", "México": "MX",
+    "Colômbia": "CO",
+    "Japão": "JP", "China": "CN", "Singapura": "SG", "Índia": "IN",
 }
 
 # Pesquisas base da especificação (sempre traduzir/adaptar por país).
@@ -123,6 +140,20 @@ def translate_query(query: str, language: str) -> str:
     return QUERY_TRANSLATIONS.get(language, {}).get(query, query)
 
 
+def queries_with_languages(country: str) -> list[tuple[str, str]]:
+    """Consultas de um país como pares (consulta, idioma)."""
+    languages = REGION_LANGUAGES.get(country, ["en"])
+    pairs: list[tuple[str, str]] = []
+    for language in languages:
+        for base_query in BASE_QUERIES:
+            localized = translate_query(base_query, language)
+            if language == "en":
+                pairs.append((f"{localized} {country}", language))
+            else:
+                pairs.append((localized, language))
+    return pairs
+
+
 @dataclass
 class CountrySearch:
     """Monta e executa as buscas de um país nos idiomas da sua região."""
@@ -130,23 +161,37 @@ class CountrySearch:
     engine: SearchEngine
 
     def queries_for_country(self, country: str) -> list[str]:
-        languages = REGION_LANGUAGES.get(country, ["en"])
-        queries: list[str] = []
-        for language in languages:
-            for base_query in BASE_QUERIES:
-                localized = translate_query(base_query, language)
-                if language == "en":
-                    queries.append(f"{localized} {country}")
-                else:
-                    queries.append(localized)
-        return queries
+        return [query for query, _ in queries_with_languages(country)]
 
     def search_country(self, country: str, max_per_query: int | None = None) -> list[SearchResult]:
-        """Executa todas as buscas do país e deduplica por URL."""
+        """Executa as buscas do país, pulando o já coberto e registrando tudo."""
         seen: set[str] = set()
         results: list[SearchResult] = []
-        for query in self.queries_for_country(country):
-            for result in self.engine.search_all(query, max_per_query):
+        all_engines = self.engine.provider_names
+        for query, language in queries_with_languages(country):
+            pending_engines = [
+                name
+                for name in all_engines
+                if not was_executed(query, country, name, "search")
+            ]
+            if not pending_engines:
+                logger.info("[%s] já coberta, pulando: %s", country, query)
+                continue
+            found, statuses = self.engine.search_detailed(
+                query, max_per_query, only=pending_engines
+            )
+            for engine_name, (count, status, detail) in statuses.items():
+                record_search(
+                    query=query,
+                    country=country,
+                    language=language,
+                    engine=engine_name,
+                    source_kind="search",
+                    results_count=count,
+                    status=status,
+                    detail=detail,
+                )
+            for result in found:
                 key = result.url.strip().lower()
                 if key and key not in seen:
                     seen.add(key)
