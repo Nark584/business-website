@@ -13,6 +13,7 @@ Toda coleta é registrada no rastreamento de cobertura (source_kind ``seed``).
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
@@ -27,15 +28,24 @@ logger = logging.getLogger(__name__)
 
 OHMYVPS_URL = "https://ohmyvps.com/"
 LOWENDTALK_PROVIDERS_URL = "https://lowendtalk.com/categories/providers"
+LOWENDBOX_URL = "https://lowendbox.com/"
+SERVERBENCH_URL = "https://serverbench.com/"
 PEERINGDB_API = "https://www.peeringdb.com/api"
 
 # Domínios dos próprios diretórios e agregadores que não são provedores.
 _NON_PROVIDER_DOMAINS = {
-    "ohmyvps.com", "lowendtalk.com", "lowendbox.com", "peeringdb.com",
-    "google.com", "youtube.com", "facebook.com", "twitter.com", "x.com",
-    "github.com", "linkedin.com", "reddit.com", "wikipedia.org",
-    "cloudflare.com", "jquery.com", "gstatic.com", "googletagmanager.com",
+    "ohmyvps.com", "lowendtalk.com", "lowendbox.com", "serverbench.com",
+    "peeringdb.com", "google.com", "youtube.com", "facebook.com",
+    "twitter.com", "x.com", "github.com", "linkedin.com", "reddit.com",
+    "wikipedia.org", "cloudflare.com", "jquery.com", "gstatic.com",
+    "googletagmanager.com", "wordpress.com", "wp.com", "gravatar.com",
+    "feedburner.com", "disqus.com", "instagram.com", "pinterest.com",
+    "tiktok.com", "t.me", "telegram.me", "fonts.googleapis.com",
 }
+
+# Caminhos de redirect/afiliado dentro dos próprios diretórios (não são
+# sites de provedor; o destino real é extraído dos links externos do post).
+_AFFILIATE_PATH_MARKERS = ("/go/", "/redirect", "/out/", "/aff", "/recommends/")
 
 
 def _looks_like_challenge(html: str) -> bool:
@@ -248,6 +258,98 @@ class SeedCollector:
         logger.info("[semente/LowEndTalk] %d candidatos.", len(candidates))
         return candidates
 
+    def _collect_link_directory(
+        self, url: str, source_name: str, query_label: str
+    ) -> list[SeedCandidate]:
+        """Coleta genérica de diretório: extrai links externos para provedores.
+
+        Tenta o GET simples; se o site responde 403, cai para o Chromium
+        headless. Ambos os passos são registrados na cobertura.
+        """
+        candidates: list[SeedCandidate] = []
+        if not self.live_enabled:
+            return candidates
+        html = self._fetch(url)
+        engine = "seed_http"
+        if not html:
+            record_search(
+                query=query_label, engine="seed_http", source_kind="seed",
+                target_url=url, status="error", detail="falha no GET",
+            )
+            html, pw_error = self._fetch_playwright(url)
+            engine = "seed_playwright"
+            if not html:
+                record_search(
+                    query=query_label, engine=engine, source_kind="seed",
+                    target_url=url, status="error",
+                    detail=pw_error or "falha no navegador",
+                )
+                return candidates
+        soup = BeautifulSoup(html, "html.parser")
+        anchors = soup.find_all("a", href=True)
+        if len(anchors) < 10 and engine == "seed_http":
+            # HTML quase sem links = shell de SPA: o conteúdo real vem de JS.
+            pw_html, pw_error = self._fetch_playwright(url)
+            if pw_html:
+                record_search(
+                    query=query_label, engine="seed_http", source_kind="seed",
+                    target_url=url, status="no_results",
+                    detail="shell de SPA sem links; conteúdo via navegador",
+                )
+                engine = "seed_playwright"
+                soup = BeautifulSoup(pw_html, "html.parser")
+                anchors = soup.find_all("a", href=True)
+            else:
+                logger.info("[semente/%s] shell de SPA; navegador falhou: %s",
+                            source_name, pw_error)
+        seen: set[str] = set()
+        base_domain = extract_domain(url)
+        for anchor in anchors:
+            href = anchor["href"]
+            if not href.startswith("http"):
+                continue
+            domain = extract_domain(href)
+            if not domain or domain == base_domain:
+                continue
+            if domain in _NON_PROVIDER_DOMAINS or domain in seen:
+                continue
+            if base_domain and any(
+                marker in href for marker in _AFFILIATE_PATH_MARKERS
+            ):
+                continue
+            name = anchor.get_text(strip=True) or domain
+            seen.add(domain)
+            candidates.append(
+                SeedCandidate(name=name[:200], domain=domain, url=href, source=source_name)
+            )
+        record_search(
+            query=query_label, engine=engine, source_kind="seed",
+            target_url=url, results_count=len(candidates),
+            status="ok" if candidates else "no_results",
+        )
+        logger.info("[semente/%s] %d candidatos (%s).", source_name, len(candidates), engine)
+        return candidates
+
+    def collect_lowendbox(self, max_pages: int = 2) -> list[SeedCandidate]:
+        """Ofertas do LowEndBox (blog de ofertas VPS, substituto do LowEndTalk).
+
+        Os posts linkam diretamente os sites dos provedores; links de
+        redirect/afiliado do próprio domínio são ignorados.
+        """
+        candidates: list[SeedCandidate] = []
+        for page in range(1, max_pages + 1):
+            if page > 1:
+                time.sleep(3)  # respiro entre páginas do mesmo site
+            url = f"{LOWENDBOX_URL}page/{page}/" if page > 1 else LOWENDBOX_URL
+            candidates.extend(
+                self._collect_link_directory(url, "LowEndBox", f"LowEndBox p{page}")
+            )
+        return candidates
+
+    def collect_serverbench(self) -> list[SeedCandidate]:
+        """Provedores listados no ServerBench (benchmarks de VPS)."""
+        return self._collect_link_directory(SERVERBENCH_URL, "ServerBench", "ServerBench")
+
     def collect_peeringdb(self, country_iso: str, limit: int = 60) -> list[SeedCandidate]:
         """Redes do PeeringDB com site próprio em um país (expansão por infra).
 
@@ -301,6 +403,8 @@ class SeedCollector:
         """Coleta todas as sementes: diretórios gerais + PeeringDB por país."""
         all_candidates = self.collect_ohmyvps()
         all_candidates.extend(self.collect_lowendtalk())
+        all_candidates.extend(self.collect_lowendbox())
+        all_candidates.extend(self.collect_serverbench())
         for country, iso in country_iso_map.items():
             batch = self.collect_peeringdb(iso)
             for candidate in batch:
