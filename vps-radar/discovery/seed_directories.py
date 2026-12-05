@@ -21,7 +21,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from config import Settings, get_settings
-from database.coverage import record_search
+from database.coverage import record_search, was_executed
 from discovery.domain_discovery import extract_domain
 
 logger = logging.getLogger(__name__)
@@ -330,20 +330,30 @@ class SeedCollector:
         logger.info("[semente/%s] %d candidatos (%s).", source_name, len(candidates), engine)
         return candidates
 
-    def collect_lowendbox(self, max_pages: int = 2) -> list[SeedCandidate]:
+    def collect_lowendbox(self, max_pages: int = 2, page_cap: int = 50) -> list[SeedCandidate]:
         """Ofertas do LowEndBox (blog de ofertas VPS, substituto do LowEndTalk).
 
-        Os posts linkam diretamente os sites dos provedores; links de
-        redirect/afiliado do próprio domínio são ignorados.
+        Paginação incremental: as páginas já coletadas em rodadas anteriores
+        (registradas na cobertura) são puladas, e cada rodada avança mais
+        ``max_pages`` no arquivo de ofertas. Os posts linkam diretamente os
+        sites dos provedores; links de redirect/afiliado do próprio domínio
+        são ignorados.
         """
         candidates: list[SeedCandidate] = []
-        for page in range(1, max_pages + 1):
-            if page > 1:
+        collected = 0
+        page = 0
+        while collected < max_pages and page < page_cap:
+            page += 1
+            label = f"LowEndBox p{page}"
+            if was_executed(label, None, "seed_http", "seed") or was_executed(
+                label, None, "seed_playwright", "seed"
+            ):
+                continue
+            if collected:
                 time.sleep(3)  # respiro entre páginas do mesmo site
-            url = f"{LOWENDBOX_URL}page/{page}/" if page > 1 else LOWENDBOX_URL
-            candidates.extend(
-                self._collect_link_directory(url, "LowEndBox", f"LowEndBox p{page}")
-            )
+            url = LOWENDBOX_URL if page == 1 else f"{LOWENDBOX_URL}page/{page}/"
+            candidates.extend(self._collect_link_directory(url, "LowEndBox", label))
+            collected += 1
         return candidates
 
     def collect_serverbench(self) -> list[SeedCandidate]:

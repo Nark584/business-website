@@ -53,7 +53,12 @@ def run_discovery_cycle(
     """
     from database.database import get_session, init_db
     from database.models import Provider
-    from discovery.country_search import COUNTRY_ISO, CountrySearch, REGION_LANGUAGES
+    from discovery.country_search import (
+        COUNTRY_ISO,
+        CountrySearch,
+        REGION_LANGUAGES,
+        queries_with_languages,
+    )
     from discovery.domain_discovery import DomainDiscovery, extract_domain
     from discovery.forum_search import ForumSearch
     from discovery.seed_directories import SeedCandidate, SeedCollector
@@ -73,6 +78,21 @@ def run_discovery_cycle(
         return
 
     target_countries = countries or list(REGION_LANGUAGES)
+    if not countries:
+        # Prioriza os países com menor cobertura de buscador (0% primeiro):
+        # se o circuit breaker abrir no meio da fase 2, os mais atrasados
+        # já foram tentados nesta rodada.
+        from database.coverage import country_coverage
+
+        expected_map = {
+            c: [q for q, _ in queries_with_languages(c)] for c in REGION_LANGUAGES
+        }
+        coverage_pct = {row["country"]: row["pct"] for row in country_coverage(expected_map)}
+        target_countries.sort(key=lambda c: coverage_pct.get(c, 0))
+        logger.info(
+            "Ordem da fase 2 por cobertura: %s",
+            ", ".join(f"{c}={coverage_pct.get(c, 0)}%" for c in target_countries[:6]),
+        )
     engine = SearchEngine.from_settings(settings)
     country_search = CountrySearch(engine)
     forum_search = ForumSearch(engine)
@@ -188,7 +208,7 @@ def run_discovery_cycle(
     # Considera os ASNs novos deste ciclo E o backlog do banco (provedores
     # com ASN cuja vizinhança ainda não foi expandida em rodadas anteriores).
     logger.info("FASE 4/4: expansão por ASN (teto de %d)…", max_asn_expansions)
-    from database.coverage import record_search, was_executed
+    from database.coverage import record_search, search_pending, was_executed
 
     asn_targets: list[tuple[int, str]] = []  # (asn, país)
     seen_asns: set[int] = set()
@@ -236,7 +256,17 @@ def run_discovery_cycle(
                 continue
             if not holder:
                 continue
-            found, statuses = engine.search_detailed(f"AS{neighbour_asn} {holder} VPS hosting")
+            resolve_query = f"AS{neighbour_asn} {holder} VPS hosting"
+            # Respeita o cooldown de rate limit e pula o já coberto: a
+            # resolução holder→domínio avança à medida que o buscador libera.
+            pending_resolve = [
+                p.name
+                for p in engine.providers
+                if search_pending(resolve_query, None, p.name, "asn_expansion")
+            ]
+            if not pending_resolve:
+                continue
+            found, statuses = engine.search_detailed(resolve_query, only=pending_resolve)
             for eng_name, (cnt, st, det) in statuses.items():
                 record_search(
                     query=f"AS{neighbour_asn} {holder} VPS hosting",
