@@ -8,7 +8,7 @@ relatório de cobertura mostra o que foi varrido versus o mapa total.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
@@ -23,6 +23,10 @@ STATUS_ERROR = "error"
 
 # Quantas execuções "ok" bastam para considerar a consulta coberta.
 COVERED_STATUSES = (STATUS_OK, STATUS_NO_RESULTS)
+
+# Intervalo mínimo entre retentativas de uma consulta que sofreu rate limit.
+# O respiro é em MINUTOS (não segundos): martelar o buscador estende o bloqueio.
+DEFAULT_RETRY_COOLDOWN_MINUTES = 20
 
 
 def record_search(
@@ -78,6 +82,59 @@ def was_executed(query: str, country: str | None, engine: str, source_kind: str)
         statement = statement.where(SearchCoverage.country == country)
     with get_session() as session:
         return int(session.execute(statement).scalar_one()) > 0
+
+
+def recently_rate_limited(
+    query: str,
+    country: str | None,
+    engine: str,
+    source_kind: str,
+    cooldown_minutes: int = DEFAULT_RETRY_COOLDOWN_MINUTES,
+) -> bool:
+    """True se esta consulta sofreu rate limit dentro do cooldown.
+
+    A retentativa de uma consulta bloqueada só acontece depois de decorrido
+    o cooldown — o respiro longo (minutos) é o que permite ao buscador
+    liberar o IP de novo.
+    """
+    threshold = datetime.utcnow() - timedelta(minutes=cooldown_minutes)
+    statement = (
+        select(func.count())
+        .select_from(SearchCoverage)
+        .where(
+            SearchCoverage.query == query[:500],
+            SearchCoverage.engine == engine[:50],
+            SearchCoverage.source_kind == source_kind[:20],
+            SearchCoverage.status == STATUS_RATE_LIMITED,
+            SearchCoverage.executed_at >= threshold,
+        )
+    )
+    if country is None:
+        statement = statement.where(SearchCoverage.country.is_(None))
+    else:
+        statement = statement.where(SearchCoverage.country == country)
+    with get_session() as session:
+        return int(session.execute(statement).scalar_one()) > 0
+
+
+def search_pending(
+    query: str,
+    country: str | None,
+    engine: str,
+    source_kind: str,
+    cooldown_minutes: int = DEFAULT_RETRY_COOLDOWN_MINUTES,
+) -> bool:
+    """True se a consulta ainda deve ser executada nesta rodada.
+
+    Pendente = nunca coberta (ok/sem resultados) E não está em cooldown de
+    rate limit. Consultas cobertas são puladas para sempre; bloqueadas
+    voltam à fila após o cooldown.
+    """
+    if was_executed(query, country, engine, source_kind):
+        return False
+    return not recently_rate_limited(
+        query, country, engine, source_kind, cooldown_minutes
+    )
 
 
 def coverage_summary() -> dict:

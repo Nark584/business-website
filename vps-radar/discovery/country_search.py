@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from database.coverage import record_search, was_executed
+from database.coverage import record_search, search_pending
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -172,7 +172,7 @@ class CountrySearch:
             pending_engines = [
                 name
                 for name in all_engines
-                if not was_executed(query, country, name, "search")
+                if search_pending(query, country, name, "search")
             ]
             if not pending_engines:
                 logger.info("[%s] já coberta, pulando: %s", country, query)

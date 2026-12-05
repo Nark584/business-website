@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-from database.coverage import record_search, was_executed
+from database.coverage import record_search, search_pending
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ class ForumSearch:
                 pending = [
                     name
                     for name in all_engines
-                    if not was_executed(query, country, name, "forum")
+                    if search_pending(query, country, name, "forum")
                 ]
                 if not pending:
                     continue

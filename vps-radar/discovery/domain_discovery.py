@@ -16,7 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from config import Settings, get_settings
-from database.coverage import record_search, was_executed
+from database.coverage import record_search, search_pending
 from discovery.search_engine import SearchEngine, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ class DomainDiscovery:
             pending = [
                 name
                 for name in all_engines
-                if not was_executed(query, country, name, "domain")
+                if search_pending(query, country, name, "domain")
             ]
             if not pending:
                 continue
