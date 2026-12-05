@@ -105,11 +105,22 @@ class DuckDuckGoHTMLProvider(BaseHTTPProvider):
     ENDPOINT = "https://html.duckduckgo.com/html/"
     BACKOFF_SECONDS = (10, 30)
     RATE_LIMIT_CODES = {202, 403, 429}
+    # Circuit breaker: após este número de rate limits consecutivos, o
+    # provedor para de tentar neste processo (o bloqueio do DDG costuma
+    # durar horas; insistir só gastaria tempo e agravaria o bloqueio).
+    MAX_CONSECUTIVE_RATE_LIMITS = 3
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        super().__init__(settings)
+        self._consecutive_rate_limits = 0
 
     def search(self, query: str, max_results: int) -> list[SearchResult]:
         self._mark(STATUS_OK)
         if not self.live_enabled:
             self._mark(STATUS_NO_RESULTS, "descoberta ao vivo desligada")
+            return []
+        if self._consecutive_rate_limits >= self.MAX_CONSECUTIVE_RATE_LIMITS:
+            self._mark(STATUS_RATE_LIMITED, "circuit breaker aberto; buscador bloqueado nesta rodada")
             return []
 
         response: httpx.Response | None = None
@@ -133,14 +144,17 @@ class DuckDuckGoHTMLProvider(BaseHTTPProvider):
                 logger.warning("[%s] falha na busca '%s': %s", self.name, query, exc)
                 return []
         else:
+            self._consecutive_rate_limits += 1
             self._mark(STATUS_RATE_LIMITED, f"HTTP {response.status_code if response else '?'} após retries")
             logger.warning("[%s] rate limit persistente em '%s'.", self.name, query)
             return []
 
         if response.status_code in self.RATE_LIMIT_CODES:
+            self._consecutive_rate_limits += 1
             self._mark(STATUS_RATE_LIMITED, f"HTTP {response.status_code} após retries")
             return []
 
+        self._consecutive_rate_limits = 0
         soup = BeautifulSoup(response.text, "html.parser")
         results: list[SearchResult] = []
         for item in soup.select(".result")[:max_results]:
@@ -158,7 +172,9 @@ class DuckDuckGoHTMLProvider(BaseHTTPProvider):
             )
         if not results:
             # DDG às vezes devolve página de anomalia sem HTTP de erro.
-            anomaly = soup.select_one(".anomaly-modal") or "no results" in response.text.lower()
+            anomaly = soup.select_one(".anomaly-modal") is not None
+            if anomaly:
+                self._consecutive_rate_limits += 1
             self._mark(
                 STATUS_RATE_LIMITED if anomaly else STATUS_NO_RESULTS,
                 "página de anomalia/captcha" if anomaly else None,
