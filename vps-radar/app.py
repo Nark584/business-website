@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -32,6 +33,33 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("vps-radar")
+
+# Títulos longos com marcas de conteúdo editorial (artigo, lista, ranking,
+# diretório) indicam página que não é site de provedor — recorrentes nos
+# resultados de buscador e sem valor como ficha de provedor.
+_EDITORIAL_TITLE = re.compile(
+    r"(?i)\b(how to|best|top\s?\d+|top providers|guide|review|vs\.?|"
+    r"comparison|compared|20[12]\d|looking for|data centers?|companies|"
+    r"directory|ranking|deals|offers|facilities|operators)\b"
+)
+_EDITORIAL_MIN_TITLE_LEN = 40
+
+# Agregadores/diretórios cujos domínios nunca são provedores.
+_AGGREGATOR_DOMAINS = {
+    "clutch.co", "datacentermap.com", "datacenterplanet.com", "datacenters.com",
+    "diegfinder.com", "coloprice.com", "inflect.com", "ensun.io",
+    "lowendtalk.com", "lowendbox.com", "vpsforlife.com", "serverfault.com",
+    "reddit.com", "quora.com", "medium.com", "elementor.com",
+}
+
+
+def _looks_editorial(name: str, domain: str) -> bool:
+    """True se o candidato é claramente página editorial/agregador, não provedor."""
+    if (domain or "").lower() in _AGGREGATOR_DOMAINS:
+        return True
+    return bool(name) and len(name) > _EDITORIAL_MIN_TITLE_LEN and bool(
+        _EDITORIAL_TITLE.search(name)
+    )
 
 
 def run_discovery_cycle(
@@ -136,7 +164,7 @@ def run_discovery_cycle(
     # --- Fase 3: deduplicação + investigação incremental ---------------------
     logger.info("FASE 3/4: investigando candidatos (teto de %d)…", max_investigations)
     seen_domains: set[str] = set()
-    investigated = new_providers = duplicates = 0
+    investigated = new_providers = duplicates = editorials = 0
     investigated_phase4 = 0
     asn_queue: list[tuple[int, str]] = []
 
@@ -146,7 +174,7 @@ def run_discovery_cycle(
         A fase 4 (expansão ASN) tem teto próprio (``max_asn_expansions``),
         independente do teto global da fase 3.
         """
-        nonlocal investigated, new_providers, duplicates, investigated_phase4
+        nonlocal investigated, new_providers, duplicates, editorials, investigated_phase4
         if phase4:
             if investigated_phase4 >= max_asn_expansions:
                 return False
@@ -170,6 +198,12 @@ def run_discovery_cycle(
             logger.info("duplicata: %s (%s)", cand.domain or cand.name, verdict.reason)
             return False
         if not cand.domain:
+            return False
+        if _looks_editorial(cand.name or "", cand.domain):
+            # Página editorial (artigo, lista, diretório) não é provedor:
+            # investigar gastaria o teto e poluiria a base.
+            editorials += 1
+            logger.info("editorial descartado: %s (%s)", cand.domain, (cand.name or "")[:60])
             return False
         if phase4:
             investigated_phase4 += 1
@@ -288,8 +322,9 @@ def run_discovery_cycle(
 
     logger.info(
         "Ciclo concluído: %d investigados (+%d via expansão), %d novos, "
-        "%d duplicados, %d ASNs expandidos.",
-        investigated, investigated_phase4, new_providers, duplicates, expansions,
+        "%d duplicados, %d editoriais descartados, %d ASNs expandidos.",
+        investigated, investigated_phase4, new_providers, duplicates, editorials,
+        expansions,
     )
 
 
